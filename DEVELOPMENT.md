@@ -1,5 +1,67 @@
 # 開発メモ（引き継ぎ用）
 
+## 別のPCで作業を始める
+
+### 1. Git と GitHub CLI を入れる
+
+Windows：
+
+```powershell
+winget install --id Git.Git -e
+winget install --id GitHub.cli -e
+```
+
+Mac（Homebrew が必要）：
+
+```sh
+brew install git gh
+```
+
+インストールしたら、ターミナルを開き直す。
+
+### 2. GitHub にログインする
+
+```powershell
+gh auth login --hostname github.com --git-protocol https --web
+gh auth setup-git
+```
+
+表示されたコードをブラウザで入力して「Authorize」を押す。`gh auth setup-git` は、`git push` のときにログイン情報を自動で渡すための設定。
+
+### 3. プロジェクトを取り出す
+
+作業したいフォルダに移動してから実行する。
+
+```powershell
+gh repo clone tyama99/kaodashi
+cd kaodashi
+```
+
+### 4. コミットの名前を設定する（このリポジトリだけ）
+
+本当のメールアドレスを公開しないよう、GitHub の非公開用アドレスを使う。
+
+```powershell
+git config user.name "tyama99"
+git config user.email "17703129+tyama99@users.noreply.github.com"
+```
+
+### 5. 修正して公開する
+
+```powershell
+git pull                      # 作業前に、ほかのPCでの変更を取り込む
+# index.html を修正する
+git add .
+git commit -m "変更内容のメモ"
+git push                      # 1〜2分で公開ページに反映される
+```
+
+複数のPCで作業するときは、作業前に必ず `git pull` する。
+
+### Claude に作業を頼むとき
+
+「このフォルダの DEVELOPMENT.md を読んでから作業して」と伝えると、構成と処理の流れをつかんでから作業できる。
+
 ## 構成
 
 | ファイル | 内容 |
