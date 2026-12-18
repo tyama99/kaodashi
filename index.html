@@ -88,6 +88,15 @@
       <option value="portrait">縦（9:16）</option>
     </select>
   </label>
+  <label>人形
+    <select id="dollMode">
+      <option value="theme">テーマの衣装</option>
+      <option value="custom" disabled>読み込んだ人形</option>
+      <option value="none">なし</option>
+    </select>
+  </label>
+  <label class="filebtn">人形画像を読み込む<input type="file" id="dollUpload" accept="image/png,image/webp,image/gif" multiple></label>
+  <label>人形の大きさ <input type="range" id="dollSize" min="0.6" max="1.6" step="0.05" value="1"></label>
   <label>穴の大きさ <input type="range" id="holeSize" min="0.7" max="1.6" step="0.05" value="1"></label>
   <label><input type="checkbox" id="cutout" checked> 顔だけ切り出す</label>
   <label><input type="checkbox" id="mirror" checked> 鏡のように表示</label>
@@ -131,6 +140,7 @@ let crop = { sx: 0, sy: 0, sw: 1280, sh: 720, k: 1 };   // カメラ映像のど
 let orient = "landscape";
 let detector = null;
 let mirror = true, holeScale = 1, themeKey = "onsen", customImage = null;
+let dollMode = "theme", dollScale = 1, dolls = [];   // 人形：theme=テーマの衣装 / custom=読み込んだ画像 / none=なし
 let holes = [];   // 読み込んだ看板画像の透明な穴
 let tracks = [], nextId = 1, lastVideoTime = -1, busy = false;
 
@@ -401,8 +411,11 @@ function renderBoard(bodies, holeGs, cut) {
   bctx.globalCompositeOperation = "source-over";
   bctx.clearRect(0, 0, W, H);
   bctx.drawImage(bgCanvas, 0, 0);
-  if (theme.costume) for (const g of bodies) theme.costume(bctx, g);
-  for (const g of holeGs) theme.ring(bctx, g, cut);
+  const useDolls = dollMode === "custom" && dolls.length;
+  if (useDolls) for (const g of bodies) drawCustomDoll(bctx, g);
+  else if (dollMode === "theme" && theme.costume) for (const g of bodies) theme.costume(bctx, g, bodyGeom(g));
+  const ring = dollMode === "theme" ? theme.ring : woodRing;
+  for (const g of holeGs) ring(bctx, g, cut);
   if (cut) return;
   bctx.globalCompositeOperation = "destination-out";
   for (const g of holeGs) { bctx.beginPath(); bctx.ellipse(g.cx, g.cy, g.rx, g.ry, 0, 0, Math.PI * 2); bctx.fill(); }
@@ -415,10 +428,15 @@ function buildBackground() {
   holes = themeKey === "custom" && customImage ? findHoles() : [];
 }
 
-// 看板画像の中の「透明な部分」を探して穴として登録する（画像の端につながる透明部分は除く）
+// 看板画像の中の「透明な穴」を探す
 function findHoles() {
-  const step = 4, gw = Math.ceil(W / step), gh = Math.ceil(H / step);
   const data = bgctx.getImageData(0, 0, W, H).data;
+  return findTransparentHoles(data, W, H, 4).slice(0, MAX_FACES).sort((a, b) => a.cx - b.cx);
+}
+
+// 画像の中で、透明で、画像の端につながっていない部分（＝くり抜いた穴）を大きい順に返す
+function findTransparentHoles(data, W, H, step) {
+  const gw = Math.ceil(W / step), gh = Math.ceil(H / step);
   const clear = new Uint8Array(gw * gh);
   for (let gy = 0; gy < gh; gy++) for (let gx = 0; gx < gw; gx++) {
     const x = Math.min(W - 1, gx * step), y = Math.min(H - 1, gy * step);
@@ -444,7 +462,43 @@ function findHoles() {
     h.cx = h.x0 + h.w / 2; h.cy = h.y0 + h.h / 2;
     found.push(h);
   }
-  return found.sort((a, b) => b.area - a.area).slice(0, MAX_FACES).sort((a, b) => a.cx - b.cx);
+  return found.sort((a, b) => b.area - a.area);
+}
+
+// 人形画像を読み込み、顔の穴の位置を調べる。穴がなければ「上の方の中央」を顔の位置とみなす
+async function loadDoll(file) {
+  const img = await createImageBitmap(file);
+  const s = Math.min(1, 800 / Math.max(img.width, img.height));   // 穴探しは縮小画像で行う
+  const w = Math.max(1, Math.round(img.width * s)), h = Math.max(1, Math.round(img.height * s));
+  const cv = document.createElement("canvas"); cv.width = w; cv.height = h;
+  const cc = cv.getContext("2d", { willReadFrequently: true });
+  cc.drawImage(img, 0, 0, w, h);
+  const found = findTransparentHoles(cc.getImageData(0, 0, w, h).data, w, h, 2)
+    .filter((o) => o.area * 4 > w * h * 0.003);
+  let hole, ok = true;
+  if (found.length) {
+    const o = found[0];
+    hole = { cx: o.cx / s, cy: o.cy / s, w: o.w / s, h: o.h / s };
+  } else {
+    ok = false;
+    hole = { cx: img.width / 2, cy: img.height * 0.17, w: img.width * 0.3, h: img.height * 0.22 };
+  }
+  return { img, hole, ok };
+}
+
+// 読み込んだ人形を、穴が顔の位置に来るように拡大・縮小して描く
+function drawCustomDoll(c, g) {
+  const d = dolls[g.slot % dolls.length], t = g.t;
+  const k = (t.h / (d.hole.h * 0.8)) * dollScale;
+  const x = t.cx - d.hole.cx * k, y = t.cy - t.h * 0.05 - d.hole.cy * k;
+  c.drawImage(d.img, x, y, d.img.width * k, d.img.height * k);
+}
+
+// 組み込みの衣装の体部分。あごの位置を固定したまま「人形の大きさ」で拡大・縮小する
+function bodyGeom(g) {
+  const chin = g.cy + 0.83 * g.ry;
+  const rx = g.rx * dollScale, ry = g.ry * dollScale;
+  return { ...g, rx, ry, cy: chin - 0.83 * ry };
 }
 
 // ---------- 描画ヘルパー ----------
@@ -669,8 +723,27 @@ function drawJidaiBg(c) {
   vtext("記念撮影処", W * 0.92, S * 0.14, S * 0.06, "#f3e6c8");
   frame(c, "#3b2414", "#a07a3a");
 }
-function drawSamurai(c, g) {
+// g = 顔の位置（兜など頭まわり）、b = 体の位置と大きさ（人形の大きさで変わる）
+function drawSamurai(c, g, b) {
+  drawSamuraiBody(c, b);
   const { cx, cy, rx, ry } = g;
+  // 兜
+  c.fillStyle = "#1c1c22";
+  c.beginPath(); c.ellipse(cx, cy - ry * 0.15, rx * 1.3, ry * 1.12, 0, Math.PI, 0); c.lineTo(cx + rx * 1.3, cy + ry * 0.1); c.lineTo(cx - rx * 1.3, cy + ry * 0.1); c.fill();
+  for (const side of [-1, 1]) {
+    c.fillStyle = "#7a1f1f";
+    c.beginPath(); c.moveTo(cx + side * rx * 1.0, cy - ry * 0.3); c.lineTo(cx + side * rx * 1.55, cy - ry * 0.45);
+    c.lineTo(cx + side * rx * 1.5, cy + ry * 0.2); c.lineTo(cx + side * rx * 1.05, cy + ry * 0.25); c.fill();
+  }
+  c.strokeStyle = "#e8c15a"; c.lineWidth = Math.max(3, rx * 0.13); c.lineCap = "round";
+  for (const side of [-1, 1]) {
+    c.beginPath(); c.moveTo(cx, cy - ry * 1.1);
+    c.quadraticCurveTo(cx + side * rx * 0.3, cy - ry * 1.7, cx + side * rx * 1.0, cy - ry * 1.95); c.stroke();
+  }
+  c.fillStyle = "#e8c15a"; circle(c, cx, cy - ry * 1.12, rx * 0.16);
+}
+function drawSamuraiBody(c, g) {
+  const { cx, rx, ry } = g;
   neck(c, g, "#e8bd94");
   const { shY, shW } = bodyPath(c, g, 1.1);
   c.fillStyle = "#7a1f1f"; c.fill();
@@ -695,22 +768,8 @@ function drawSamurai(c, g) {
     c.strokeStyle = "#1a0a0a"; c.lineWidth = 2; c.strokeRect(-shW * 0.28, 0, shW * 0.56, ry * 1.3);
     c.restore();
   }
-  // 兜
-  c.fillStyle = "#1c1c22";
-  c.beginPath(); c.ellipse(cx, cy - ry * 0.15, rx * 1.3, ry * 1.12, 0, Math.PI, 0); c.lineTo(cx + rx * 1.3, cy + ry * 0.1); c.lineTo(cx - rx * 1.3, cy + ry * 0.1); c.fill();
-  for (const side of [-1, 1]) {
-    c.fillStyle = "#7a1f1f";
-    c.beginPath(); c.moveTo(cx + side * rx * 1.0, cy - ry * 0.3); c.lineTo(cx + side * rx * 1.55, cy - ry * 0.45);
-    c.lineTo(cx + side * rx * 1.5, cy + ry * 0.2); c.lineTo(cx + side * rx * 1.05, cy + ry * 0.25); c.fill();
-  }
-  c.strokeStyle = "#e8c15a"; c.lineWidth = Math.max(3, rx * 0.13); c.lineCap = "round";
-  for (const side of [-1, 1]) {
-    c.beginPath(); c.moveTo(cx, cy - ry * 1.1);
-    c.quadraticCurveTo(cx + side * rx * 0.3, cy - ry * 1.7, cx + side * rx * 1.0, cy - ry * 1.95); c.stroke();
-  }
-  c.fillStyle = "#e8c15a"; circle(c, cx, cy - ry * 1.12, rx * 0.16);
 }
-function drawHime(c, g) {
+function drawHime(c, g, b) {
   const { cx, cy, rx, ry } = g;
   // 髪
   c.fillStyle = "#121014";
@@ -720,21 +779,21 @@ function drawHime(c, g) {
   c.strokeStyle = "#e8c15a"; c.lineWidth = Math.max(2, rx * 0.05);
   c.beginPath(); c.moveTo(cx + rx * 1.05, cy - ry * 0.75); c.lineTo(cx + rx * 1.5, cy - ry * 1.05); c.stroke();
   c.fillStyle = "#d8344a"; circle(c, cx + rx * 1.5, cy - ry * 1.05, rx * 0.08);
-  neck(c, g, "#f3d2b8");
-  const { shY, shW } = bodyPath(c, g);
+  neck(c, b, "#f3d2b8");
+  const { shY, shW } = bodyPath(c, b);
   c.save(); c.clip();
-  c.fillStyle = usePattern(c, "#e8c15a", "#b3122e", g); c.fillRect(cx - shW * 1.3, shY - ry, shW * 2.6, H);
-  collar(c, g, shY, ["#ffffff", "#e8c15a", "#2f7d4f"], "#f3d2b8");
+  c.fillStyle = usePattern(c, "#e8c15a", "#b3122e", b); c.fillRect(b.cx - shW * 1.3, shY - b.ry, shW * 2.6, H);
+  collar(c, b, shY, ["#ffffff", "#e8c15a", "#2f7d4f"], "#f3d2b8");
   c.restore();
   // 胸元にかかる髪
   c.fillStyle = "#121014";
   for (const side of [-1, 1]) {
     c.beginPath(); c.moveTo(cx + side * rx * 0.95, cy + ry * 0.4); c.lineTo(cx + side * rx * 1.25, cy + ry * 0.4);
-    c.lineTo(cx + side * rx * 1.15, shY + ry * 1.2); c.lineTo(cx + side * rx * 0.85, shY + ry * 1.1); c.fill();
+    c.lineTo(cx + side * rx * 1.15, shY + b.ry * 1.2); c.lineTo(cx + side * rx * 0.85, shY + b.ry * 1.1); c.fill();
   }
-  outline(c, g);
+  outline(c, b);
 }
-const drawJidai = (c, g) => (g.slot % 2 === 0 ? drawSamurai(c, g) : drawHime(c, g));
+const drawJidai = (c, g, b) => (g.slot % 2 === 0 ? drawSamurai(c, g, b) : drawHime(c, g, b));
 
 // ---------- 看板テーマ：宇宙飛行士 ----------
 function drawSpaceBg(c) {
@@ -818,9 +877,9 @@ function drawCustomBg(c) {
 }
 
 const THEMES = {
-  onsen:  { bg: drawOnsenBg,  costume: drawYukata,    ring: woodRing },
-  jidai:  { bg: drawJidaiBg,  costume: drawJidai,     ring: woodRing },
-  space:  { bg: drawSpaceBg,  costume: drawAstronaut, ring: helmetRing },
+  onsen:  { bg: drawOnsenBg,  costume: (c, g, b) => drawYukata(c, b),    ring: woodRing },
+  jidai:  { bg: drawJidaiBg,  costume: drawJidai,                         ring: woodRing },
+  space:  { bg: drawSpaceBg,  costume: (c, g, b) => drawAstronaut(c, b), ring: helmetRing },
   custom: { bg: drawCustomBg, costume: null,          ring: woodRing },
 };
 
@@ -876,6 +935,21 @@ async function shareFile(file) {
 $("theme").addEventListener("change", (e) => { themeKey = e.target.value; buildBackground(); updateHint(); });
 $("orient").addEventListener("change", (e) => { orient = e.target.value; setupSize(); updateHint(); });
 $("holeSize").addEventListener("input", (e) => { holeScale = parseFloat(e.target.value); });
+$("dollSize").addEventListener("input", (e) => { dollScale = parseFloat(e.target.value); });
+$("dollMode").addEventListener("change", (e) => { dollMode = e.target.value; });
+$("dollUpload").addEventListener("change", async (e) => {
+  const files = [...e.target.files].slice(0, MAX_FACES); if (!files.length) return;
+  try {
+    dolls = await Promise.all(files.map(loadDoll));
+    const opt = $("dollMode").querySelector('option[value="custom"]');
+    opt.disabled = false; $("dollMode").value = "custom"; dollMode = "custom";
+    const ng = dolls.filter((d) => !d.ok).length;
+    setStatus(`人形画像を ${dolls.length} 枚読み込みました` + (dolls.length > 1 ? "（人ごとに順番に割り当てます）" : "") +
+      (ng ? `。${ng} 枚は顔の穴が見つからないので、画像の上の方の中央に顔を合わせます` : ""));
+    if (holes.length) setStatus("人形は、穴あき看板を使っていないときに表示されます。看板を組み込みテーマに戻してください");
+  } catch (err) { console.error(err); setStatus("人形画像を読み込めませんでした"); }
+  e.target.value = "";
+});
 $("mirror").addEventListener("change", (e) => { mirror = e.target.checked; tracks = []; maskReady = false; });
 $("cutout").addEventListener("change", (e) => { cutout = e.target.checked; maskReady = false; });
 $("shoot").addEventListener("click", shoot);
