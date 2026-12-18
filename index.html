@@ -96,6 +96,8 @@
     </select>
   </label>
   <label class="filebtn">人形画像を読み込む<input type="file" id="dollUpload" accept="image/png,image/webp,image/gif" multiple></label>
+  <label>顔の大きさ <input type="range" id="faceSize" min="0.4" max="1.5" step="0.05" value="1"></label>
+  <label><input type="checkbox" id="autoFit" checked> 近いときは自動で小さく</label>
   <label>人形の大きさ <input type="range" id="dollSize" min="0.6" max="1.6" step="0.05" value="1"></label>
   <label>穴の大きさ <input type="range" id="holeSize" min="0.7" max="1.6" step="0.05" value="1"></label>
   <label><input type="checkbox" id="cutout" checked> 顔だけ切り出す</label>
@@ -140,6 +142,7 @@ let crop = { sx: 0, sy: 0, sw: 1280, sh: 720, k: 1 };   // カメラ映像のど
 let orient = "landscape";
 let detector = null;
 let mirror = true, holeScale = 1, themeKey = "onsen", customImage = null;
+let faceScale = 1, autoFit = true;   // 顔の表示サイズ／近いときに自動で縮めるか
 let dollMode = "theme", dollScale = 1, dolls = [];   // 人形：theme=テーマの衣装 / custom=読み込んだ画像 / none=なし
 let holes = [];   // 読み込んだ看板画像の透明な穴
 let tracks = [], nextId = 1, lastVideoTime = -1, busy = false;
@@ -362,6 +365,26 @@ function buildFaceLayer(vis) {
   fctx.globalCompositeOperation = "source-over";
 }
 
+// 画面に表示する顔の大きさ。顔の中心を基準に縮小・拡大した「見かけの顔」を作る
+function displayFace(t) {
+  let s = faceScale;
+  const cap = Math.min(W, H) * 0.32;                  // 自動調整：顔の高さがこれを超えたら縮める
+  if (autoFit && t.h * s > cap) s = cap / t.h;
+  return {
+    ...t, s, real: t, w: t.w * s, h: t.h * s,
+    pts: t.pts.map(([x, y]) => [t.cx + (x - t.cx) * s, t.cy + (y - t.cy) * s]),
+  };
+}
+
+// 本物の位置で作った顔の映像を、見かけの顔の大きさに変えて描く
+function drawScaledFace(src, v, clip) {
+  ctx.save();
+  ctx.beginPath(); clip(); ctx.clip();
+  ctx.translate(v.cx, v.cy); ctx.scale(v.s, v.s); ctx.translate(-v.real.cx, -v.real.cy);
+  if (src) ctx.drawImage(src, 0, 0); else drawVideo(ctx);
+  ctx.restore();
+}
+
 function draw() {
   const vis = visibleTracks();
   ctx.globalCompositeOperation = "source-over";
@@ -370,17 +393,29 @@ function draw() {
 
   if (holes.length) { drawFixedHoles(vis); return; }
 
-  const gs = vis.map((t) => geom(t, 1));
+  const vv = vis.map(displayFace);
+  const gs = vv.map((t) => geom(t, 1));
   if (cutout && segmenter) {
     // 顔だけ切り出し：看板（穴なし）の上に、顔の輪郭内の人物部分だけを重ねる
     renderBoard(gs, gs, true);
     ctx.drawImage(board, 0, 0);
-    if (maskReady && vis.length) { buildFaceLayer(vis); ctx.drawImage(faceLayer, 0, 0); }
+    if (maskReady && vis.length) {
+      buildFaceLayer(vis);
+      // 人ごとに、その人の顔のまわりだけを切り取って大きさを変える
+      for (const v of vv) {
+        drawScaledFace(faceLayer, v, () => ctx.ellipse(v.cx, v.cy - v.h * 0.15, v.w * 0.95, v.h * 1.1, 0, 0, Math.PI * 2));
+      }
+    }
     return;
   }
-  // 従来の穴あき看板
+  // 従来の穴あき看板：穴の中に、大きさを変えた顔の映像を描く
   drawVideo(ctx);
-  renderBoard(gs, vis.map((t) => geom(t, holeScale)), false);
+  const holeGs = vv.map((t) => geom(t, holeScale));
+  for (let i = 0; i < vv.length; i++) {
+    const v = vv[i], g = holeGs[i];
+    if (Math.abs(v.s - 1) > 0.01) drawScaledFace(null, v, () => ctx.ellipse(g.cx, g.cy, g.rx + 2, g.ry + 2, 0, 0, Math.PI * 2));
+  }
+  renderBoard(gs, holeGs, false);
   ctx.drawImage(board, 0, 0);
 }
 
@@ -396,7 +431,7 @@ function drawFixedHoles(vis) {
   for (const { t, h } of pairs) {
     if (tUsed.has(t) || hUsed.has(h)) continue;
     tUsed.add(t); hUsed.add(h);
-    const s = ((h.h * 0.72) / t.h) * holeScale;
+    const s = ((h.h * 0.72) / t.h) * holeScale * faceScale;
     ctx.save();
     ctx.beginPath(); ctx.rect(h.x0 - 6, h.y0 - 6, h.w + 12, h.h + 12); ctx.clip();
     ctx.translate(h.cx, h.cy + h.h * 0.08); ctx.scale(s, s); ctx.translate(-t.cx, -t.cy);
@@ -936,6 +971,8 @@ $("theme").addEventListener("change", (e) => { themeKey = e.target.value; buildB
 $("orient").addEventListener("change", (e) => { orient = e.target.value; setupSize(); updateHint(); });
 $("holeSize").addEventListener("input", (e) => { holeScale = parseFloat(e.target.value); });
 $("dollSize").addEventListener("input", (e) => { dollScale = parseFloat(e.target.value); });
+$("faceSize").addEventListener("input", (e) => { faceScale = parseFloat(e.target.value); });
+$("autoFit").addEventListener("change", (e) => { autoFit = e.target.checked; });
 $("dollMode").addEventListener("change", (e) => { dollMode = e.target.value; });
 $("dollUpload").addEventListener("change", async (e) => {
   const files = [...e.target.files].slice(0, MAX_FACES); if (!files.length) return;
