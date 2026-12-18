@@ -365,22 +365,28 @@ function buildFaceLayer(vis) {
   fctx.globalCompositeOperation = "source-over";
 }
 
-// 画面に表示する顔の大きさ。顔の中心を基準に縮小・拡大した「見かけの顔」を作る
+// 画面に表示する顔と、人形の基準になる顔を作る
+//  base：近いときの自動縮小だけをかけた顔（人形の大きさはこれ×「人形の大きさ」）
+//  表示する顔：base をさらに「顔の大きさ」で、あごの位置を固定して拡大・縮小したもの
 function displayFace(t) {
-  let s = faceScale;
   const cap = Math.min(W, H) * 0.32;                  // 自動調整：顔の高さがこれを超えたら縮める
-  if (autoFit && t.h * s > cap) s = cap / t.h;
+  const sAuto = autoFit && t.h > cap ? cap / t.h : 1;
+  const base = { cx: t.cx, cy: t.cy, w: t.w * sAuto, h: t.h * sAuto, slot: t.slot };
+  const chinX = t.cx, chinY = t.cy + base.h / 2;      // 人形の首の付け根＝あご
+  const realChinY = t.cy + t.h / 2;
+  const s = sAuto * faceScale;
   return {
-    ...t, s, real: t, w: t.w * s, h: t.h * s,
-    pts: t.pts.map(([x, y]) => [t.cx + (x - t.cx) * s, t.cy + (y - t.cy) * s]),
+    ...t, s, real: t, base, chinX, chinY, realChinY,
+    cy: chinY - (t.h * s) / 2, w: t.w * s, h: t.h * s,
+    pts: t.pts.map(([x, y]) => [chinX + (x - t.cx) * s, chinY + (y - realChinY) * s]),
   };
 }
 
-// 本物の位置で作った顔の映像を、見かけの顔の大きさに変えて描く
+// 本物の位置で作った顔の映像を、表示する顔の大きさ・位置に変えて描く
 function drawScaledFace(src, v, clip) {
   ctx.save();
   ctx.beginPath(); clip(); ctx.clip();
-  ctx.translate(v.cx, v.cy); ctx.scale(v.s, v.s); ctx.translate(-v.real.cx, -v.real.cy);
+  ctx.translate(v.chinX, v.chinY); ctx.scale(v.s, v.s); ctx.translate(-v.real.cx, -v.realChinY);
   if (src) ctx.drawImage(src, 0, 0); else drawVideo(ctx);
   ctx.restore();
 }
@@ -413,7 +419,7 @@ function draw() {
   const holeGs = vv.map((t) => geom(t, holeScale));
   for (let i = 0; i < vv.length; i++) {
     const v = vv[i], g = holeGs[i];
-    if (Math.abs(v.s - 1) > 0.01) drawScaledFace(null, v, () => ctx.ellipse(g.cx, g.cy, g.rx + 2, g.ry + 2, 0, 0, Math.PI * 2));
+    if (Math.abs(v.s - 1) > 0.01 || Math.abs(v.chinY - v.realChinY) > 0.5) drawScaledFace(null, v, () => ctx.ellipse(g.cx, g.cy, g.rx + 2, g.ry + 2, 0, 0, Math.PI * 2));
   }
   renderBoard(gs, holeGs, false);
   ctx.drawImage(board, 0, 0);
@@ -447,8 +453,11 @@ function renderBoard(bodies, holeGs, cut) {
   bctx.clearRect(0, 0, W, H);
   bctx.drawImage(bgCanvas, 0, 0);
   const useDolls = dollMode === "custom" && dolls.length;
-  if (useDolls) for (const g of bodies) drawCustomDoll(bctx, g);
-  else if (dollMode === "theme" && theme.costume) for (const g of bodies) theme.costume(bctx, g, bodyGeom(g));
+  // 人形は表示する顔ではなく base の顔（自動縮小だけかけた顔）を基準にする
+  if (useDolls) for (const g of bodies) drawCustomDoll(bctx, g.t.base ? { ...g, t: g.t.base } : g);
+  else if (dollMode === "theme" && theme.costume) {
+    for (const g of bodies) theme.costume(bctx, g, bodyGeom(g.t.base ? geom(g.t.base) : g));
+  }
   const ring = dollMode === "theme" ? theme.ring : woodRing;
   for (const g of holeGs) ring(bctx, g, cut);
   if (cut) return;
