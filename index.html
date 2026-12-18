@@ -1,0 +1,918 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>リアルタイム顔出し看板</title>
+<style>
+  :root { --bg:#1d1a17; --panel:#2a2622; --accent:#e2553f; --text:#f5efe6; --muted:#b9ad9e; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Meiryo", sans-serif;
+    min-height: 100vh; display: flex; flex-direction: column; align-items: center;
+  }
+  header { padding: 14px 20px 6px; text-align: center; }
+  h1 { margin: 0; font-size: 1.4rem; letter-spacing: .08em; }
+  #status { color: var(--muted); font-size: .9rem; margin-top: 4px; min-height: 1.2em; }
+  #stage {
+    position: relative; width: min(96vw, calc((100vh - 240px) * 16 / 9));
+    aspect-ratio: 16 / 9; background: #000; border-radius: 10px; overflow: hidden;
+    box-shadow: 0 10px 40px rgba(0,0,0,.5);
+  }
+  #stage canvas { width: 100%; height: 100%; display: block; object-fit: contain; }
+  #stage:fullscreen { width: 100vw !important; height: 100vh; border-radius: 0; aspect-ratio: auto !important; }
+  #countdown {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    font-size: min(30vw, 260px); font-weight: 900; color: #fff;
+    text-shadow: 0 0 30px rgba(0,0,0,.8); pointer-events: none;
+  }
+  #flash { position: absolute; inset: 0; background: #fff; opacity: 0; pointer-events: none; transition: opacity .5s; }
+  #hint {
+    position: absolute; left: 50%; bottom: 7%; transform: translateX(-50%);
+    background: rgba(0,0,0,.65); padding: 8px 20px; border-radius: 999px; font-size: clamp(.8rem, 1.6vw, 1.1rem);
+    pointer-events: none; transition: opacity .3s; white-space: nowrap;
+  }
+  .controls { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; justify-content: center; padding: 14px; max-width: 1100px; }
+  .controls label { display: flex; align-items: center; gap: 6px; font-size: .95rem; color: var(--muted); }
+  select, button, .filebtn {
+    font: inherit; color: var(--text); background: var(--panel); border: 1px solid #4a433b;
+    border-radius: 8px; padding: 7px 12px; cursor: pointer;
+  }
+  button:hover, .filebtn:hover, select:hover { border-color: #7a6f62; }
+  #shoot { background: var(--accent); border-color: var(--accent); font-weight: 700; font-size: 1.05rem; padding: 9px 26px; }
+  #shoot:disabled { opacity: .5; cursor: default; }
+  input[type=file] { display: none; }
+  input[type=range] { width: 120px; accent-color: var(--accent); }
+  #gallery { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; padding: 0 14px 24px; max-width: 1100px; }
+  #gallery a { display: block; border: 2px solid #4a433b; border-radius: 6px; overflow: hidden; }
+  #gallery a:hover { border-color: var(--accent); }
+  #gallery img { display: block; height: 90px; }
+  #share { background: #2f7d4f; border-color: #2f7d4f; font-weight: 700; }
+  .tip { color: var(--muted); font-size: .8rem; margin: -6px 0 8px; display: none; }
+  @media (max-width: 700px) {
+    header { padding: 8px 12px 4px; }
+    h1 { font-size: 1.1rem; }
+    .controls { gap: 8px 10px; padding: 10px 8px; }
+    .controls label { font-size: .85rem; }
+    #stage { width: min(98vw, calc((100vh - 260px) * 16 / 9)); }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>リアルタイム顔出し看板</h1>
+  <div id="status">準備中…</div>
+</header>
+
+<div id="stage">
+  <canvas id="view"></canvas>
+  <div id="hint">カメラの前に立ってください（最大4人）</div>
+  <div id="countdown"></div>
+  <div id="flash"></div>
+</div>
+
+<div class="controls">
+  <label>看板
+    <select id="theme">
+      <option value="onsen">温泉と富士山</option>
+      <option value="jidai">時代劇</option>
+      <option value="space">宇宙飛行士</option>
+      <option value="custom" disabled>読み込んだ画像</option>
+    </select>
+  </label>
+  <label class="filebtn">看板画像を読み込む<input type="file" id="upload" accept="image/*"></label>
+  <label>向き
+    <select id="orient">
+      <option value="landscape">横（16:9）</option>
+      <option value="portrait">縦（9:16）</option>
+    </select>
+  </label>
+  <label>穴の大きさ <input type="range" id="holeSize" min="0.7" max="1.6" step="0.05" value="1"></label>
+  <label><input type="checkbox" id="cutout" checked> 顔だけ切り出す</label>
+  <label><input type="checkbox" id="mirror" checked> 鏡のように表示</label>
+  <button id="switchCam" hidden>🔄 カメラ切替</button>
+  <button id="fullscreen">全画面</button>
+  <button id="shoot" disabled>📸 撮影</button>
+  <button id="share" hidden>📤 保存・共有</button>
+</div>
+<div class="tip" id="tip">写真をタップすると保存・共有できます</div>
+<div id="gallery"></div>
+
+<script type="module">
+import { FaceLandmarker, ImageSegmenter, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+const WASM_URL  = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
+const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
+const SEG_MODEL_URL = "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite";
+// 顔の輪郭（おでこ→右→あご→左）の点番号
+const FACE_OVAL = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377,
+  152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109];
+const MAX_FACES = 4;
+const GOTHIC = '"Hiragino Kaku Gothic ProN","Yu Gothic UI","Meiryo",sans-serif';
+const MINCHO = '"Hiragino Mincho ProN","Yu Mincho","MS Mincho",serif';
+
+const $ = (id) => document.getElementById(id);
+const view = $("view"), ctx = view.getContext("2d");
+const board = document.createElement("canvas"), bctx = board.getContext("2d");
+const bgCanvas = document.createElement("canvas"), bgctx = bgCanvas.getContext("2d", { willReadFrequently: true });
+const video = document.createElement("video");
+video.playsInline = true; video.muted = true;
+
+// 顔だけ切り出し用：小さい画像で人物の領域を判定し、拡大してマスクにする
+const faceLayer = document.createElement("canvas"), fctx = faceLayer.getContext("2d");
+const ellCanvas = document.createElement("canvas"), ectx = ellCanvas.getContext("2d");
+const segCanvas = document.createElement("canvas"), sctx = segCanvas.getContext("2d", { willReadFrequently: true });
+const maskCanvas = document.createElement("canvas"), mctx = maskCanvas.getContext("2d");
+let maskImage = null, maskReady = false, segmenter = null, cutout = true;
+
+let W = 1280, H = 720, VW = 1280, VH = 720;
+let crop = { sx: 0, sy: 0, sw: 1280, sh: 720, k: 1 };   // カメラ映像のどこを切り取って表示するか
+let orient = "landscape";
+let detector = null;
+let mirror = true, holeScale = 1, themeKey = "onsen", customImage = null;
+let holes = [];   // 読み込んだ看板画像の透明な穴
+let tracks = [], nextId = 1, lastVideoTime = -1, busy = false;
+
+const setStatus = (t) => { $("status").textContent = t; };
+
+// ---------- 起動 ----------
+const isMobile = matchMedia("(pointer: coarse)").matches;
+let facing = "user";   // user=前面カメラ, environment=背面カメラ
+
+// カメラを起動（切り替え時は前のカメラを止めてから起動し直す）
+async function startCamera() {
+  if (video.srcObject) video.srcObject.getTracks().forEach((t) => t.stop());
+  const size = isMobile ? { width: { ideal: 1280 }, height: { ideal: 720 } } : { width: { ideal: 1920 }, height: { ideal: 1080 } };
+  const stream = await navigator.mediaDevices.getUserMedia({ video: { ...size, facingMode: { ideal: facing } }, audio: false });
+  video.srcObject = stream;
+  await video.play();
+  // 前面カメラは鏡のように、背面カメラはそのまま表示する
+  mirror = facing === "user"; $("mirror").checked = mirror;
+  applyVideoSize();
+}
+
+// 映像の縦横に合わせて出力サイズを決める（スマホを回転したときも呼ばれる）
+function applyVideoSize() {
+  const vw = video.videoWidth || 1280, vh = video.videoHeight || 720;
+  const rotated = (vh > vw) !== (VH > VW);
+  VW = vw; VH = vh;
+  if (rotated) { orient = VH > VW ? "portrait" : "landscape"; $("orient").value = orient; }
+  setupSize(); updateHint();
+}
+video.addEventListener("resize", () => {
+  if (video.videoWidth && (video.videoWidth !== VW || video.videoHeight !== VH)) applyVideoSize();
+});
+
+async function start() {
+  try {
+    setStatus("カメラを起動しています…");
+    await startCamera();
+    // カメラが2つ以上あれば切り替えボタンを出す（起動は待たせない）
+    navigator.mediaDevices.enumerateDevices()
+      .then((devices) => { if (devices.filter((d) => d.kind === "videoinput").length > 1) $("switchCam").hidden = false; })
+      .catch(() => {});
+  } catch (e) {
+    console.error(e);
+    setStatus("カメラを使えませんでした。ブラウザのカメラ許可を確認してください（" + e.name + "）");
+    return;
+  }
+  try {
+    setStatus("顔検出モデルを読み込んでいます…");
+    const fileset = await FilesetResolver.forVisionTasks(WASM_URL);
+    const opts = (delegate) => ({
+      baseOptions: { modelAssetPath: MODEL_URL, delegate },
+      runningMode: "VIDEO", numFaces: MAX_FACES,
+      minFaceDetectionConfidence: 0.5, minFacePresenceConfidence: 0.5, minTrackingConfidence: 0.5,
+    });
+    try { detector = await FaceLandmarker.createFromOptions(fileset, opts("GPU")); }
+    catch { detector = await FaceLandmarker.createFromOptions(fileset, opts("CPU")); }
+    try {
+      setStatus("人物切り出しモデルを読み込んでいます…");
+      const segOpts = (delegate) => ({
+        baseOptions: { modelAssetPath: SEG_MODEL_URL, delegate },
+        runningMode: "VIDEO", outputConfidenceMasks: true, outputCategoryMask: false,
+      });
+      try { segmenter = await ImageSegmenter.createFromOptions(fileset, segOpts("GPU")); }
+      catch { segmenter = await ImageSegmenter.createFromOptions(fileset, segOpts("CPU")); }
+    } catch (e) {
+      console.error(e);
+      segmenter = null; cutout = false;
+      $("cutout").checked = false; $("cutout").disabled = true;
+    }
+  } catch (e) {
+    console.error(e);
+    setStatus("顔検出モデルを読み込めませんでした。インターネット接続を確認してください。");
+    return;
+  }
+  setStatus("準備完了！ カメラの前に立ってください");
+  $("shoot").disabled = false;
+  requestAnimationFrame(loop);
+}
+
+// 出力サイズ（縦・横）を決め、カメラ映像の中央から同じ比率で切り取る
+function setupSize() {
+  [W, H] = orient === "portrait" ? [720, 1280] : [1280, 720];
+  for (const c of [view, board, bgCanvas, faceLayer, ellCanvas]) { c.width = W; c.height = H; }
+  const a = W / H;
+  let sw, sh;
+  if (VW / VH > a) { sh = VH; sw = VH * a; } else { sw = VW; sh = VW / a; }
+  crop = { sx: (VW - sw) / 2, sy: (VH - sh) / 2, sw, sh, k: W / sw };
+  const SW = W > H ? 384 : 256, SH = Math.round((SW * H) / W);
+  for (const c of [segCanvas, maskCanvas]) { c.width = SW; c.height = SH; }
+  maskImage = mctx.createImageData(SW, SH);
+  maskReady = false; tracks = [];
+  const stage = $("stage");
+  stage.style.aspectRatio = `${W} / ${H}`;
+  stage.style.width = `min(96vw, calc((100vh - 240px) * ${W / H}))`;
+  buildBackground();
+}
+
+// ---------- メインループ ----------
+function loop() {
+  requestAnimationFrame(loop);
+  if (video.readyState < 2) return;
+  if (video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    const now = performance.now();
+    const res = detector.detectForVideo(video, now);
+    updateTracks(toFaces(res.faceLandmarks || []));
+    if (segmenter && cutout) updateMask(now);
+  }
+  draw();
+}
+
+// 人物らしさ（0〜1）をマスク画像の透明度に変換する
+function updateMask(ts) {
+  const SW = segCanvas.width, SH = segCanvas.height;
+  sctx.save();
+  if (mirror) { sctx.translate(SW, 0); sctx.scale(-1, 1); }
+  sctx.drawImage(video, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, SW, SH);
+  sctx.restore();
+  segmenter.segmentForVideo(segCanvas, ts, (result) => {
+    const masks = result.confidenceMasks;
+    if (!masks || !masks.length) return;
+    const m = masks.length > 1 ? masks[1] : masks[0];
+    const conf = m.getAsFloat32Array();
+    const px = maskImage.data;
+    for (let i = 0; i < conf.length; i++) {
+      const a = Math.min(1, Math.max(0, (conf[i] - 0.35) / 0.3));
+      px[i * 4 + 3] = a * 255;
+    }
+    mctx.putImageData(maskImage, 0, 0);
+    maskReady = true;
+  });
+}
+
+// 顔の特徴点から、輪郭の点列と外接枠（画面座標）を作る
+function toFaces(landmarkSets) {
+  return landmarkSets.slice(0, MAX_FACES).map((lm) => {
+    const pts = FACE_OVAL.map((i) => {
+      let x = (lm[i].x * VW - crop.sx) * crop.k;
+      if (mirror) x = W - x;
+      return [x, (lm[i].y * VH - crop.sy) * crop.k];
+    });
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const [x, y] of pts) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+    return { cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, w: x1 - x0, h: y1 - y0, pts };
+  }).filter((f) => f.cx > 0 && f.cx < W && f.cy > 0 && f.cy < H);
+}
+
+// 検出結果をフレーム間で追跡し、なめらかに動かす
+function updateTracks(ds) {
+  const pairs = [];
+  tracks.forEach((t, i) => ds.forEach((d, j) => pairs.push({ i, j, dist: Math.hypot(t.cx - d.cx, t.cy - d.cy) })));
+  pairs.sort((a, b) => a.dist - b.dist);
+  const tUsed = new Set(), dUsed = new Set();
+  for (const p of pairs) {
+    if (tUsed.has(p.i) || dUsed.has(p.j)) continue;
+    const t = tracks[p.i], d = ds[p.j];
+    if (p.dist > Math.max(t.w, d.w) * 1.2) continue;
+    tUsed.add(p.i); dUsed.add(p.j);
+    const a = 0.45;
+    t.cx += (d.cx - t.cx) * a; t.cy += (d.cy - t.cy) * a;
+    t.w += (d.w - t.w) * a;    t.h += (d.h - t.h) * a;
+    t.pts.forEach((p, k) => { p[0] += (d.pts[k][0] - p[0]) * 0.6; p[1] += (d.pts[k][1] - p[1]) * 0.6; });
+    t.miss = 0; t.hits++;
+  }
+  tracks.forEach((t, i) => { if (!tUsed.has(i)) t.miss++; });
+  tracks = tracks.filter((t) => t.miss <= 10);
+
+  ds.forEach((d, j) => {
+    if (dUsed.has(j) || tracks.length >= MAX_FACES) return;
+    const usedSlots = new Set(tracks.map((t) => t.slot));
+    let slot = 0; while (usedSlots.has(slot)) slot++;
+    tracks.push({ id: nextId++, slot, ...d, pts: d.pts.map((p) => [...p]), miss: 0, hits: 1 });
+  });
+}
+
+const visibleTracks = () => tracks.filter((t) => t.hits >= 2).sort((a, b) => a.cx - b.cx);
+
+// scale=1 は人形（衣装）用の基準サイズ。穴の大きさスライダーは穴だけに効かせる
+function geom(t, scale = 1) {
+  return { cx: t.cx, cy: t.cy - t.h * 0.1, rx: t.w * 0.65 * scale, ry: t.h * 0.72 * scale, slot: t.slot, t };
+}
+
+// 顔の輪郭どおりの切り抜き形。あごから下はそのまま、上側だけ髪が入るように広げる
+function faceShapePath(c, t) {
+  const cx = t.cx, cy = t.cy, hh = t.h / 2;
+  c.beginPath();
+  t.pts.forEach(([x, y], k) => {
+    const up = Math.max(0, (cy - y) / hh);           // 0（中央より下）〜1（おでこの頂点）
+    const s = y > cy ? 1.02 : 1 + (0.08 + 0.4 * up) * holeScale;
+    const px = cx + (x - cx) * s, py = cy + (y - cy) * s;
+    k ? c.lineTo(px, py) : c.moveTo(px, py);
+  });
+  c.closePath();
+}
+
+function drawVideo(c) {
+  c.save();
+  if (mirror) { c.translate(W, 0); c.scale(-1, 1); }
+  c.drawImage(video, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, W, H);
+  c.restore();
+}
+
+// 顔（＋髪）だけを切り抜いたレイヤーを作る
+function buildFaceLayer(vis) {
+  ectx.clearRect(0, 0, W, H);
+  ectx.fillStyle = "#000";
+  for (const t of vis) {
+    ectx.filter = `blur(${Math.max(1.5, t.w * 0.025)}px)`; // 輪郭を少しぼかしてなじませる
+    faceShapePath(ectx, t); ectx.fill();
+  }
+  ectx.filter = "none";
+  fctx.globalCompositeOperation = "source-over";
+  fctx.clearRect(0, 0, W, H);
+  drawVideo(fctx);
+  fctx.globalCompositeOperation = "destination-in";
+  fctx.imageSmoothingEnabled = true;
+  fctx.drawImage(maskCanvas, 0, 0, W, H);
+  fctx.drawImage(ellCanvas, 0, 0);
+  fctx.globalCompositeOperation = "source-over";
+}
+
+function draw() {
+  const vis = visibleTracks();
+  ctx.globalCompositeOperation = "source-over";
+  ctx.clearRect(0, 0, W, H);
+  $("hint").style.opacity = vis.length ? 0 : 1;
+
+  if (holes.length) { drawFixedHoles(vis); return; }
+
+  const gs = vis.map((t) => geom(t, 1));
+  if (cutout && segmenter) {
+    // 顔だけ切り出し：看板（穴なし）の上に、顔の輪郭内の人物部分だけを重ねる
+    renderBoard(gs, gs, true);
+    ctx.drawImage(board, 0, 0);
+    if (maskReady && vis.length) { buildFaceLayer(vis); ctx.drawImage(faceLayer, 0, 0); }
+    return;
+  }
+  // 従来の穴あき看板
+  drawVideo(ctx);
+  renderBoard(gs, vis.map((t) => geom(t, holeScale)), false);
+  ctx.drawImage(board, 0, 0);
+}
+
+// 読み込んだ看板の穴に、近くにいる人の顔を拡大・縮小してはめ込む
+function drawFixedHoles(vis) {
+  ctx.fillStyle = "#1b1b1b"; ctx.fillRect(0, 0, W, H);
+  const useCut = cutout && segmenter && maskReady;
+  if (useCut && vis.length) buildFaceLayer(vis);
+  const pairs = [];
+  vis.forEach((t) => holes.forEach((h) => pairs.push({ t, h, d: Math.abs(t.cx - h.cx) + 0.3 * Math.abs(t.cy - h.cy) })));
+  pairs.sort((a, b) => a.d - b.d);
+  const tUsed = new Set(), hUsed = new Set();
+  for (const { t, h } of pairs) {
+    if (tUsed.has(t) || hUsed.has(h)) continue;
+    tUsed.add(t); hUsed.add(h);
+    const s = ((h.h * 0.72) / t.h) * holeScale;
+    ctx.save();
+    ctx.beginPath(); ctx.rect(h.x0 - 6, h.y0 - 6, h.w + 12, h.h + 12); ctx.clip();
+    ctx.translate(h.cx, h.cy + h.h * 0.08); ctx.scale(s, s); ctx.translate(-t.cx, -t.cy);
+    if (useCut) ctx.drawImage(faceLayer, 0, 0); else drawVideo(ctx);
+    ctx.restore();
+  }
+  ctx.drawImage(bgCanvas, 0, 0);
+}
+
+function renderBoard(bodies, holeGs, cut) {
+  const theme = THEMES[themeKey];
+  bctx.globalCompositeOperation = "source-over";
+  bctx.clearRect(0, 0, W, H);
+  bctx.drawImage(bgCanvas, 0, 0);
+  if (theme.costume) for (const g of bodies) theme.costume(bctx, g);
+  for (const g of holeGs) theme.ring(bctx, g, cut);
+  if (cut) return;
+  bctx.globalCompositeOperation = "destination-out";
+  for (const g of holeGs) { bctx.beginPath(); bctx.ellipse(g.cx, g.cy, g.rx, g.ry, 0, 0, Math.PI * 2); bctx.fill(); }
+  bctx.globalCompositeOperation = "source-over";
+}
+
+function buildBackground() {
+  bgctx.clearRect(0, 0, W, H);
+  THEMES[themeKey].bg(bgctx);
+  holes = themeKey === "custom" && customImage ? findHoles() : [];
+}
+
+// 看板画像の中の「透明な部分」を探して穴として登録する（画像の端につながる透明部分は除く）
+function findHoles() {
+  const step = 4, gw = Math.ceil(W / step), gh = Math.ceil(H / step);
+  const data = bgctx.getImageData(0, 0, W, H).data;
+  const clear = new Uint8Array(gw * gh);
+  for (let gy = 0; gy < gh; gy++) for (let gx = 0; gx < gw; gx++) {
+    const x = Math.min(W - 1, gx * step), y = Math.min(H - 1, gy * step);
+    clear[gy * gw + gx] = data[(y * W + x) * 4 + 3] < 128 ? 1 : 0;
+  }
+  const seen = new Uint8Array(gw * gh), found = [];
+  for (let i = 0; i < clear.length; i++) {
+    if (!clear[i] || seen[i]) continue;
+    let x0 = Infinity, y0 = Infinity, x1 = -1, y1 = -1, n = 0, edge = false;
+    const stack = [i]; seen[i] = 1;
+    while (stack.length) {
+      const c = stack.pop(), gx = c % gw, gy = (c / gw) | 0;
+      n++; x0 = Math.min(x0, gx); x1 = Math.max(x1, gx); y0 = Math.min(y0, gy); y1 = Math.max(y1, gy);
+      if (gx === 0 || gy === 0 || gx === gw - 1 || gy === gh - 1) edge = true;
+      for (const nb of [c - 1, c + 1, c - gw, c + gw]) {
+        if (nb < 0 || nb >= clear.length || seen[nb] || !clear[nb]) continue;
+        if ((nb === c - 1 && gx === 0) || (nb === c + 1 && gx === gw - 1)) continue;
+        seen[nb] = 1; stack.push(nb);
+      }
+    }
+    if (edge || n * step * step < W * H * 0.002) continue;
+    const h = { x0: x0 * step, y0: y0 * step, w: (x1 - x0 + 1) * step, h: (y1 - y0 + 1) * step, area: n };
+    h.cx = h.x0 + h.w / 2; h.cy = h.y0 + h.h / 2;
+    found.push(h);
+  }
+  return found.sort((a, b) => b.area - a.area).slice(0, MAX_FACES).sort((a, b) => a.cx - b.cx);
+}
+
+// ---------- 描画ヘルパー ----------
+const minSide = () => Math.min(W, H);
+// 富士山や城などの大きな絵の拡大率（横向きで1、縦向きでは画面幅に合わせる）
+const sceneScale = () => Math.min((W * 1.6) / 1280, H / 720);
+
+function mulberry32(a) {
+  return () => { a |= 0; a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+}
+function circle(c, x, y, r) { c.beginPath(); c.arc(x, y, r, 0, Math.PI * 2); c.fill(); }
+function rrect(c, x, y, w, h, r) {
+  c.beginPath(); c.moveTo(x + r, y); c.arcTo(x + w, y, x + w, y + h, r); c.arcTo(x + w, y + h, x, y + h, r);
+  c.arcTo(x, y + h, x, y, r); c.arcTo(x, y, x + w, y, r); c.closePath();
+}
+function frame(c, color, inner) {
+  const lw = minSide() * 0.035;
+  c.lineWidth = lw; c.strokeStyle = color; c.strokeRect(lw / 2, lw / 2, W - lw, H - lw);
+  c.lineWidth = Math.max(2, minSide() * 0.004); c.strokeStyle = inner; c.strokeRect(lw, lw, W - lw * 2, H - lw * 2);
+}
+// 文字が画面幅に収まるようにフォントサイズを決める
+function fitFont(c, text, weight, family, size, maxW) {
+  c.font = `${weight} ${size}px ${family}`;
+  const w = c.measureText(text).width;
+  if (w > maxW) { size *= maxW / w; c.font = `${weight} ${size}px ${family}`; }
+  return size;
+}
+function cloud(c, x, y, s) {
+  c.fillStyle = "rgba(255,255,255,.9)";
+  circle(c, x, y, s); circle(c, x + s * 1.1, y - s * 0.4, s * 1.2); circle(c, x + s * 2.3, y, s * 0.95);
+  c.fillRect(x, y - s * 0.2, s * 2.3, s * 1.1);
+}
+function flowerPath(c, x, y, r) {
+  for (let k = 0; k < 5; k++) {
+    const a = (k / 5) * Math.PI * 2 - Math.PI / 2;
+    c.beginPath(); c.arc(x + Math.cos(a) * r, y + Math.sin(a) * r, r * 0.75, 0, Math.PI * 2); c.fill();
+  }
+}
+
+const patCache = {};
+function getPattern(fg, bg) {
+  const key = fg + bg;
+  if (!patCache[key]) {
+    const t = document.createElement("canvas"); t.width = t.height = 60;
+    const tc = t.getContext("2d");
+    tc.fillStyle = bg; tc.fillRect(0, 0, 60, 60);
+    tc.fillStyle = fg; flowerPath(tc, 15, 15, 4.5); flowerPath(tc, 45, 45, 4.5);
+    tc.fillStyle = bg; circle(tc, 15, 15, 2); circle(tc, 45, 45, 2);
+    patCache[key] = bctx.createPattern(t, "repeat");
+  }
+  return patCache[key];
+}
+function usePattern(c, fg, bg, g) {
+  const p = getPattern(fg, bg);
+  p.setTransform(new DOMMatrix().translateSelf(g.cx, g.cy).scaleSelf(g.rx / 70));
+  return p;
+}
+
+// 肩から下の胴体の輪郭
+function bodyPath(c, g, widen = 1) {
+  const { cx, cy, rx, ry } = g;
+  // あご（約 cy + 0.83ry）のすぐ下に肩が来るようにして、首を短めにする
+  const shY = cy + ry * 1.1, shW = rx * 2.3 * widen;
+  c.beginPath();
+  c.moveTo(cx - rx * 0.6, shY - ry * 0.15);
+  c.bezierCurveTo(cx - shW * 0.8, shY - ry * 0.12, cx - shW, shY + ry * 0.05, cx - shW * 1.03, shY + ry * 0.6);
+  c.lineTo(cx - shW * 1.12, H + 50); c.lineTo(cx + shW * 1.12, H + 50);
+  c.lineTo(cx + shW * 1.03, shY + ry * 0.6);
+  c.bezierCurveTo(cx + shW, shY + ry * 0.05, cx + shW * 0.8, shY - ry * 0.12, cx + rx * 0.6, shY - ry * 0.15);
+  c.closePath();
+  return { shY, shW };
+}
+function neck(c, g, color = "#f0c6a0") {
+  c.fillStyle = color; c.fillRect(g.cx - g.rx * 0.42, g.cy + g.ry * 0.4, g.rx * 0.84, g.ry * 1.2);
+}
+// 着物の襟（Vネック）
+function collar(c, g, shY, bands, skin = "#f0c6a0") {
+  const { cx, rx, ry } = g, top = shY - ry * 0.3, vy = shY + ry * 1.0;
+  c.fillStyle = skin;
+  c.beginPath(); c.moveTo(cx - rx * 0.5, top); c.lineTo(cx + rx * 0.5, top); c.lineTo(cx + rx * 0.05, vy); c.closePath(); c.fill();
+  c.lineCap = "butt";
+  bands.forEach((col, k) => {
+    const o = k * rx * 0.16;
+    c.strokeStyle = col; c.lineWidth = rx * 0.2;
+    c.beginPath(); c.moveTo(cx + rx * 0.55 + o, top); c.lineTo(cx + rx * 0.05 + o * 0.4, vy + o); c.stroke();
+    c.beginPath(); c.moveTo(cx - rx * 0.55 - o, top); c.lineTo(cx + rx * 0.35 + o * 0.4, vy + ry * 0.45 + o); c.stroke();
+  });
+}
+function outline(c, g, widen) { bodyPath(c, g, widen); c.strokeStyle = "rgba(0,0,0,.4)"; c.lineWidth = Math.max(2, g.rx * 0.04); c.stroke(); }
+
+// ---------- 看板テーマ：温泉と富士山 ----------
+function drawOnsenBg(c) {
+  const S = minSide(), k = sceneScale();
+  const g = c.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#6ec6ff"); g.addColorStop(0.65, "#d9f1ff"); g.addColorStop(1, "#fff6e0");
+  c.fillStyle = g; c.fillRect(0, 0, W, H);
+  c.fillStyle = "#ffd34d"; circle(c, W * 0.86, H * 0.3, S * 0.075);
+  cloud(c, W * 0.1, H * 0.32, S * 0.035); cloud(c, W * 0.66, H * 0.24, S * 0.03);
+  // 富士山（横向き 1280×720 で設計した形を、ふもと中央を基準に拡大縮小）
+  c.save(); c.translate(W / 2, H * 0.82); c.scale(k, k);
+  const P = (x, y) => [x * 1280 - 640, y * 720 - 590];
+  c.fillStyle = "#3f64a8";
+  c.beginPath(); c.moveTo(...P(0.05, 0.82)); c.lineTo(...P(0.42, 0.33));
+  c.quadraticCurveTo(...P(0.5, 0.3), ...P(0.58, 0.33)); c.lineTo(...P(0.95, 0.82)); c.fill();
+  c.fillStyle = "#fff";
+  c.beginPath(); c.moveTo(...P(0.42, 0.33)); c.quadraticCurveTo(...P(0.5, 0.3), ...P(0.58, 0.33));
+  [[0.656, 0.43], [0.62, 0.41], [0.585, 0.455], [0.545, 0.415], [0.5, 0.46], [0.455, 0.415], [0.415, 0.455], [0.38, 0.41], [0.344, 0.43]]
+    .forEach(([x, y]) => c.lineTo(...P(x, y)));
+  c.closePath(); c.fill();
+  c.restore();
+  // 丘
+  c.fillStyle = "#5fae5a";
+  c.beginPath(); c.moveTo(0, H * 0.78); c.quadraticCurveTo(W * 0.3, H * 0.72, W * 0.6, H * 0.8);
+  c.quadraticCurveTo(W * 0.85, H * 0.74, W, H * 0.77); c.lineTo(W, H); c.lineTo(0, H); c.fill();
+  c.fillStyle = "#4b9449";
+  c.beginPath(); c.moveTo(0, H * 0.9); c.quadraticCurveTo(W * 0.5, H * 0.84, W, H * 0.92); c.lineTo(W, H); c.lineTo(0, H); c.fill();
+  // 桜
+  const rnd = mulberry32(7);
+  for (const [bx, by] of [[0.04, 0.2], [0.96, 0.18], [0.03, 0.62], [0.97, 0.6]]) {
+    for (let i = 0; i < 26; i++) {
+      c.fillStyle = ["#ffc4d8", "#ffadc8", "#ffe0ea"][i % 3];
+      circle(c, W * bx + (rnd() - 0.5) * S * 0.2, H * by + (rnd() - 0.5) * S * 0.22, S * (0.018 + rnd() * 0.025));
+    }
+  }
+  // 温泉マーク
+  c.font = `bold ${S * 0.12}px sans-serif`; c.fillStyle = "#d8343f"; c.textAlign = "center"; c.textBaseline = "middle";
+  c.fillText("♨", W * 0.08, H * 0.86); c.fillText("♨", W * 0.92, H * 0.86);
+  // 看板の題字
+  const text = "ようこそ！ 富士の湯温泉へ";
+  const fs = fitFont(c, text, 900, GOTHIC, S * 0.065, W * 0.78);
+  const tw = c.measureText(text).width, bw = tw + fs * 1.6, bh = fs * 1.85, bx = (W - bw) / 2, by = S * 0.045;
+  c.fillStyle = "#c8282e"; rrect(c, bx, by, bw, bh, fs * 0.3); c.fill();
+  c.lineWidth = fs * 0.09; c.strokeStyle = "#fff2c4"; rrect(c, bx + fs * 0.2, by + fs * 0.2, bw - fs * 0.4, bh - fs * 0.4, fs * 0.2); c.stroke();
+  c.fillStyle = "#fff"; c.fillText(text, W / 2, by + bh / 2);
+  frame(c, "#8b5a2b", "#5c3a18");
+}
+const YUKATA = [
+  { base: "#24427f", pat: "#ffffff", obi: "#e9c04a" },
+  { base: "#c23a6b", pat: "#ffe3ef", obi: "#5b2a86" },
+  { base: "#2e7a55", pat: "#e8ffe9", obi: "#f2d16b" },
+  { base: "#e07b1a", pat: "#fff1dc", obi: "#2a3b7a" },
+];
+function drawYukata(c, g) {
+  const s = YUKATA[g.slot % 4];
+  neck(c, g);
+  const { shY, shW } = bodyPath(c, g);
+  c.save(); c.clip();
+  c.fillStyle = usePattern(c, s.pat, s.base, g); c.fillRect(g.cx - shW * 1.3, shY - g.ry, shW * 2.6, H);
+  collar(c, g, shY, ["#f6f1e7"]);
+  const oy = shY + g.ry * 1.75;
+  c.fillStyle = s.obi; c.fillRect(g.cx - shW * 1.3, oy, shW * 2.6, g.ry * 0.75);
+  c.fillStyle = "rgba(0,0,0,.25)"; c.fillRect(g.cx - shW * 1.3, oy + g.ry * 0.33, shW * 2.6, g.ry * 0.08);
+  c.restore();
+  outline(c, g);
+}
+function woodRing(c, g, cut) {
+  if (cut) return; // 切り出しモードでは穴の縁は描かない
+  const lw = Math.max(4, g.rx * 0.1);
+  c.lineWidth = lw; c.strokeStyle = "#4a2e14";
+  c.beginPath(); c.ellipse(g.cx, g.cy, g.rx + lw * 0.35, g.ry + lw * 0.35, 0, 0, Math.PI * 2); c.stroke();
+}
+
+// ---------- 看板テーマ：時代劇 ----------
+function drawJidaiBg(c) {
+  const S = minSide(), k = sceneScale();
+  const g = c.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#141a3a"); g.addColorStop(0.6, "#3d2f55"); g.addColorStop(1, "#6b4a5a");
+  c.fillStyle = g; c.fillRect(0, 0, W, H);
+  const rnd = mulberry32(3);
+  for (let i = 0; i < 90; i++) { c.fillStyle = `rgba(255,255,255,${0.3 + rnd() * 0.6})`; circle(c, rnd() * W, rnd() * H * 0.6, rnd() * 1.6 + 0.4); }
+  const mx = W * 0.8, my = H * 0.2;
+  const mg = c.createRadialGradient(mx, my, S * 0.05, mx, my, S * 0.22);
+  mg.addColorStop(0, "rgba(255,240,190,.5)"); mg.addColorStop(1, "rgba(255,240,190,0)");
+  c.fillStyle = mg; c.fillRect(0, 0, W, H);
+  c.fillStyle = "#fff4c2"; circle(c, mx, my, S * 0.08);
+  // 城（横向き 1280×720 で設計した形を、石垣の下端中央を基準に拡大縮小）
+  c.save(); c.translate(W / 2, H * 0.8); c.scale(k, k);
+  const X = (v) => v * 1280 - 640, Y = (v) => v * 720 - 576, DX = (v) => v * 1280, DY = (v) => v * 720;
+  c.fillStyle = "#5d5d66";
+  c.beginPath(); c.moveTo(X(0.32), Y(0.8)); c.lineTo(X(0.68), Y(0.8)); c.lineTo(X(0.645), Y(0.62)); c.lineTo(X(0.355), Y(0.62)); c.fill();
+  c.strokeStyle = "rgba(0,0,0,.3)"; c.lineWidth = 1.5;
+  for (let y = 0.65; y < 0.8; y += 0.035) { c.beginPath(); c.moveTo(X(0.33), Y(y)); c.lineTo(X(0.67), Y(y)); c.stroke(); }
+  const tier = (wl, wr, wt, wb, rl, rr, rt) => {
+    c.fillStyle = "#d9d5de"; c.fillRect(X(wl), Y(wt), DX(wr - wl), DY(wb - wt));
+    c.fillStyle = "#2b2f3d";
+    for (let x = wl + 0.02; x < wr - 0.015; x += 0.035) c.fillRect(X(x), Y(wt + (wb - wt) * 0.35), DX(0.012), DY((wb - wt) * 0.35));
+    c.fillStyle = "#283041";
+    c.beginPath(); c.moveTo(X(rl - 0.015), Y(wt + 0.008)); c.quadraticCurveTo(X(rl + 0.01), Y(wt), X(rl + 0.03), Y(rt));
+    c.lineTo(X(rr - 0.03), Y(rt)); c.quadraticCurveTo(X(rr - 0.01), Y(wt), X(rr + 0.015), Y(wt + 0.008)); c.closePath(); c.fill();
+  };
+  tier(0.37, 0.63, 0.53, 0.62, 0.34, 0.66, 0.465);
+  tier(0.405, 0.595, 0.4, 0.465, 0.38, 0.62, 0.34);
+  tier(0.44, 0.56, 0.285, 0.34, 0.42, 0.58, 0.22);
+  c.fillStyle = "#e8c15a";
+  for (const sx of [0.455, 0.545]) {
+    const d = sx < 0.5 ? 1 : -1;
+    c.beginPath(); c.moveTo(X(sx), Y(0.225)); c.lineTo(X(sx - d * 0.012), Y(0.19)); c.lineTo(X(sx + d * 0.008), Y(0.22)); c.fill();
+  }
+  c.restore();
+  // 地面と松
+  c.fillStyle = "#16141f";
+  c.beginPath(); c.moveTo(0, H * 0.82); c.quadraticCurveTo(W * 0.5, H * 0.76, W, H * 0.82); c.lineTo(W, H); c.lineTo(0, H); c.fill();
+  const pine = (x, s) => {
+    const by = H * 0.85, u = (S / 720) * s;
+    c.fillStyle = "#1e2a24";
+    c.fillRect(x - 7 * u, by - 180 * u, 14 * u, 180 * u);
+    for (const [dx, dy, r] of [[0, -216, 50], [-64, -166, 40], [64, -180, 43]]) {
+      c.beginPath(); c.ellipse(x + dx * u, by + dy * u, r * 1.6 * u, r * 0.6 * u, 0, 0, Math.PI * 2); c.fill();
+    }
+  };
+  pine(W * 0.2, 1); pine(W * 0.82, 0.85);
+  // 題字（縦書き）
+  const vtext = (str, x, y, size, color) => {
+    c.font = `900 ${size}px ${MINCHO}`; c.textAlign = "center"; c.textBaseline = "middle";
+    [...str].forEach((ch, i) => {
+      c.lineWidth = size * 0.12; c.strokeStyle = "#1a0f08"; c.strokeText(ch, x, y + i * size * 1.05);
+      c.fillStyle = color; c.fillText(ch, x, y + i * size * 1.05);
+    });
+  };
+  vtext("天下統一", W * 0.09, S * 0.17, S * 0.11, "#e8c15a");
+  vtext("記念撮影処", W * 0.92, S * 0.14, S * 0.06, "#f3e6c8");
+  frame(c, "#3b2414", "#a07a3a");
+}
+function drawSamurai(c, g) {
+  const { cx, cy, rx, ry } = g;
+  neck(c, g, "#e8bd94");
+  const { shY, shW } = bodyPath(c, g, 1.1);
+  c.fillStyle = "#7a1f1f"; c.fill();
+  c.save(); c.clip();
+  const rowH = ry * 0.28;
+  c.strokeStyle = "#d9a93a"; c.lineWidth = Math.max(1.5, rx * 0.04);
+  for (let y = shY + ry * 0.4; y < H + rowH; y += rowH) {
+    c.fillStyle = "#5e1414"; c.fillRect(cx - shW * 1.3, y, shW * 2.6, rowH * 0.45);
+    for (let x = cx - shW * 1.3; x < cx + shW * 1.3; x += rowH * 0.6) { c.beginPath(); c.moveTo(x, y); c.lineTo(x, y + rowH); c.stroke(); }
+  }
+  c.fillStyle = "#1f1f24"; rrect(c, cx - shW * 0.55, shY + ry * 0.35, shW * 1.1, ry * 2.4, rx * 0.25); c.fill();
+  c.strokeStyle = "#d9a93a"; c.lineWidth = Math.max(2, rx * 0.06);
+  c.beginPath(); c.arc(cx, shY + ry * 1.2, rx * 0.35, 0, Math.PI * 2); c.stroke();
+  c.beginPath(); c.arc(cx, shY + ry * 1.2, rx * 0.12, 0, Math.PI * 2); c.stroke();
+  c.restore();
+  // 袖（肩当て）
+  for (const side of [-1, 1]) {
+    c.save(); c.translate(cx + side * shW * 0.95, shY + ry * 0.45); c.rotate(side * 0.18);
+    c.fillStyle = "#7a1f1f"; c.fillRect(-shW * 0.28, 0, shW * 0.56, ry * 1.3);
+    c.strokeStyle = "#d9a93a"; c.lineWidth = Math.max(1.5, rx * 0.035);
+    for (let k = 1; k < 5; k++) { c.beginPath(); c.moveTo(-shW * 0.28, ry * 0.26 * k); c.lineTo(shW * 0.28, ry * 0.26 * k); c.stroke(); }
+    c.strokeStyle = "#1a0a0a"; c.lineWidth = 2; c.strokeRect(-shW * 0.28, 0, shW * 0.56, ry * 1.3);
+    c.restore();
+  }
+  // 兜
+  c.fillStyle = "#1c1c22";
+  c.beginPath(); c.ellipse(cx, cy - ry * 0.15, rx * 1.3, ry * 1.12, 0, Math.PI, 0); c.lineTo(cx + rx * 1.3, cy + ry * 0.1); c.lineTo(cx - rx * 1.3, cy + ry * 0.1); c.fill();
+  for (const side of [-1, 1]) {
+    c.fillStyle = "#7a1f1f";
+    c.beginPath(); c.moveTo(cx + side * rx * 1.0, cy - ry * 0.3); c.lineTo(cx + side * rx * 1.55, cy - ry * 0.45);
+    c.lineTo(cx + side * rx * 1.5, cy + ry * 0.2); c.lineTo(cx + side * rx * 1.05, cy + ry * 0.25); c.fill();
+  }
+  c.strokeStyle = "#e8c15a"; c.lineWidth = Math.max(3, rx * 0.13); c.lineCap = "round";
+  for (const side of [-1, 1]) {
+    c.beginPath(); c.moveTo(cx, cy - ry * 1.1);
+    c.quadraticCurveTo(cx + side * rx * 0.3, cy - ry * 1.7, cx + side * rx * 1.0, cy - ry * 1.95); c.stroke();
+  }
+  c.fillStyle = "#e8c15a"; circle(c, cx, cy - ry * 1.12, rx * 0.16);
+}
+function drawHime(c, g) {
+  const { cx, cy, rx, ry } = g;
+  // 髪
+  c.fillStyle = "#121014";
+  c.beginPath(); c.ellipse(cx, cy - ry * 0.05, rx * 1.3, ry * 1.18, 0, 0, Math.PI * 2); c.fill();
+  c.fillRect(cx - rx * 1.25, cy, rx * 2.5, ry * 2.3);
+  c.fillStyle = "#e8c15a"; circle(c, cx + rx * 1.05, cy - ry * 0.75, rx * 0.14);
+  c.strokeStyle = "#e8c15a"; c.lineWidth = Math.max(2, rx * 0.05);
+  c.beginPath(); c.moveTo(cx + rx * 1.05, cy - ry * 0.75); c.lineTo(cx + rx * 1.5, cy - ry * 1.05); c.stroke();
+  c.fillStyle = "#d8344a"; circle(c, cx + rx * 1.5, cy - ry * 1.05, rx * 0.08);
+  neck(c, g, "#f3d2b8");
+  const { shY, shW } = bodyPath(c, g);
+  c.save(); c.clip();
+  c.fillStyle = usePattern(c, "#e8c15a", "#b3122e", g); c.fillRect(cx - shW * 1.3, shY - ry, shW * 2.6, H);
+  collar(c, g, shY, ["#ffffff", "#e8c15a", "#2f7d4f"], "#f3d2b8");
+  c.restore();
+  // 胸元にかかる髪
+  c.fillStyle = "#121014";
+  for (const side of [-1, 1]) {
+    c.beginPath(); c.moveTo(cx + side * rx * 0.95, cy + ry * 0.4); c.lineTo(cx + side * rx * 1.25, cy + ry * 0.4);
+    c.lineTo(cx + side * rx * 1.15, shY + ry * 1.2); c.lineTo(cx + side * rx * 0.85, shY + ry * 1.1); c.fill();
+  }
+  outline(c, g);
+}
+const drawJidai = (c, g) => (g.slot % 2 === 0 ? drawSamurai(c, g) : drawHime(c, g));
+
+// ---------- 看板テーマ：宇宙飛行士 ----------
+function drawSpaceBg(c) {
+  const S = minSide();
+  const g = c.createRadialGradient(W * 0.7, H * 0.3, 0, W * 0.7, H * 0.3, Math.max(W, H) * 0.8);
+  g.addColorStop(0, "#2a2f6b"); g.addColorStop(1, "#05060f");
+  c.fillStyle = g; c.fillRect(0, 0, W, H);
+  const neb = c.createRadialGradient(W * 0.3, H * 0.55, 0, W * 0.3, H * 0.55, S * 0.45);
+  neb.addColorStop(0, "rgba(170,80,200,.35)"); neb.addColorStop(1, "rgba(170,80,200,0)");
+  c.fillStyle = neb; c.fillRect(0, 0, W, H);
+  const rnd = mulberry32(11);
+  for (let i = 0; i < 220; i++) { c.fillStyle = `rgba(255,255,255,${0.3 + rnd() * 0.7})`; circle(c, rnd() * W, rnd() * H, rnd() * 1.8 + 0.3); }
+  // 環のある惑星
+  const pr = S * 0.09, px = Math.max(W * 0.13, pr * 2), py = H * 0.28;
+  c.strokeStyle = "rgba(240,200,150,.8)"; c.lineWidth = S * 0.012;
+  c.beginPath(); c.ellipse(px, py, pr * 1.9, pr * 0.5, -0.35, Math.PI, Math.PI * 2); c.stroke();
+  const pg = c.createLinearGradient(px - pr, py - pr, px + pr, py + pr);
+  pg.addColorStop(0, "#ffcf8a"); pg.addColorStop(1, "#b8562a");
+  c.fillStyle = pg; circle(c, px, py, pr);
+  c.beginPath(); c.ellipse(px, py, pr * 1.9, pr * 0.5, -0.35, 0, Math.PI); c.stroke();
+  // 地球
+  const er = Math.max(W, H * 1.2) * 0.75, ex = W / 2, ey = H * 0.76 + er;
+  c.save(); c.beginPath(); c.arc(ex, ey, er, 0, Math.PI * 2); c.clip();
+  const eg = c.createRadialGradient(ex, ey - er, 0, ex, ey, er);
+  eg.addColorStop(0, "#5fb4ff"); eg.addColorStop(1, "#123a8a");
+  c.fillStyle = eg; c.fillRect(0, 0, W, H);
+  c.fillStyle = "#3f9a5a";
+  for (const [dx, dy, a, b] of [[-0.3, 0.08, 0.15, 0.05], [0.1, 0.04, 0.11, 0.035], [0.35, 0.1, 0.09, 0.045]]) {
+    c.beginPath(); c.ellipse(ex + er * dx, ey - er + er * dy, er * a, er * b, 0.1, 0, Math.PI * 2); c.fill();
+  }
+  c.restore();
+  c.strokeStyle = "rgba(140,200,255,.6)"; c.lineWidth = S * 0.012; c.beginPath(); c.arc(ex, ey, er + S * 0.006, 0, Math.PI * 2); c.stroke();
+  c.textAlign = "center"; c.textBaseline = "middle";
+  fitFont(c, "宇宙旅行 記念撮影", 900, GOTHIC, S * 0.07, W * 0.8);
+  c.shadowColor = "#6fb6ff"; c.shadowBlur = S * 0.03; c.fillStyle = "#fff";
+  c.fillText("宇宙旅行 記念撮影", W * 0.5, S * 0.1); c.shadowBlur = 0;
+  frame(c, "#8a939e", "#cfd6de");
+}
+const PATCH = ["#2d5bd1", "#d13a2d", "#2da45b", "#d19a2d"];
+function drawAstronaut(c, g) {
+  const { cx, rx, ry } = g;
+  const { shY, shW } = bodyPath(c, g, 1.15);
+  const sg = c.createLinearGradient(cx - shW, 0, cx + shW, 0);
+  sg.addColorStop(0, "#c9ced6"); sg.addColorStop(0.5, "#ffffff"); sg.addColorStop(1, "#b8bec8");
+  c.fillStyle = sg; c.fill();
+  c.save(); c.clip();
+  c.fillStyle = "#8f99a6"; rrect(c, cx - shW * 0.35, shY + ry * 0.95, shW * 0.7, ry * 0.85, rx * 0.12); c.fill();
+  ["#e84a4a", "#4ab0e8", "#5ad46a"].forEach((col, k) => { c.fillStyle = col; circle(c, cx - shW * 0.2 + k * shW * 0.2, shY + ry * 1.25, rx * 0.11); });
+  c.fillStyle = "#3a4250"; c.fillRect(cx - shW * 0.25, shY + ry * 1.55, shW * 0.5, ry * 0.12);
+  c.fillStyle = PATCH[g.slot % 4]; circle(c, cx - shW * 0.75, shY + ry * 0.85, rx * 0.28);
+  c.fillStyle = "#fff"; c.font = `bold ${rx * 0.32}px sans-serif`; c.textAlign = "center"; c.textBaseline = "middle";
+  c.fillText("★", cx - shW * 0.75, shY + ry * 0.87);
+  c.restore();
+  outline(c, g, 1.15);
+}
+function helmetRing(c, g, cut) {
+  const { cx, cy, rx, ry } = g;
+  c.fillStyle = "#3d6bd6";
+  c.beginPath(); c.ellipse(cx, cy + ry * 1.25, rx * 1.25, ry * 0.3, 0, 0, Math.PI * 2); c.fill();
+  const hg = c.createRadialGradient(cx - rx * 0.4, cy - ry * 0.6, rx * 0.2, cx, cy, rx * 1.5);
+  hg.addColorStop(0, "#ffffff"); hg.addColorStop(1, "#b9c0ca");
+  c.fillStyle = hg;
+  c.beginPath(); c.ellipse(cx, cy, rx * 1.38, ry * 1.28, 0, 0, Math.PI * 2); c.fill();
+  c.strokeStyle = "#7d8794"; c.lineWidth = Math.max(2, rx * 0.04); c.stroke();
+  if (cut) {
+    // ヘルメットの内側（バイザー）を暗く塗り、その上に顔だけを重ねる
+    const vg = c.createRadialGradient(cx - rx * 0.3, cy - ry * 0.4, rx * 0.1, cx, cy, rx * 1.1);
+    vg.addColorStop(0, "#3a4f78"); vg.addColorStop(1, "#0d1424");
+    c.fillStyle = vg; c.beginPath(); c.ellipse(cx, cy, rx * 1.03, ry * 1.03, 0, 0, Math.PI * 2); c.fill();
+  }
+  c.strokeStyle = "#d4a73a"; c.lineWidth = Math.max(3, rx * 0.1);
+  c.beginPath(); c.ellipse(cx, cy, rx * 1.03, ry * 1.03, 0, 0, Math.PI * 2); c.stroke();
+}
+
+// ---------- 看板テーマ：読み込んだ画像 ----------
+function drawCustomBg(c) {
+  if (!customImage) { c.fillStyle = "#555"; c.fillRect(0, 0, W, H); return; }
+  const s = Math.max(W / customImage.width, H / customImage.height);
+  const w = customImage.width * s, h = customImage.height * s;
+  c.drawImage(customImage, (W - w) / 2, (H - h) / 2, w, h);
+}
+
+const THEMES = {
+  onsen:  { bg: drawOnsenBg,  costume: drawYukata,    ring: woodRing },
+  jidai:  { bg: drawJidaiBg,  costume: drawJidai,     ring: woodRing },
+  space:  { bg: drawSpaceBg,  costume: drawAstronaut, ring: helmetRing },
+  custom: { bg: drawCustomBg, costume: null,          ring: woodRing },
+};
+
+function updateHint() {
+  $("hint").textContent = holes.length
+    ? `看板の穴の後ろに立ってください（穴 ${holes.length} か所）`
+    : "カメラの前に立ってください（最大4人）";
+}
+
+// ---------- 撮影 ----------
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function shoot() {
+  if (busy || !detector) return;
+  busy = true; $("shoot").disabled = true;
+  const cd = $("countdown");
+  for (const n of [3, 2, 1]) { cd.textContent = n; await sleep(1000); }
+  cd.textContent = "";
+  const blob = await new Promise((r) => view.toBlob(r, "image/jpeg", 0.92));
+  const flash = $("flash");
+  flash.style.transition = "none"; flash.style.opacity = 1;
+  requestAnimationFrame(() => { flash.style.transition = "opacity .5s"; flash.style.opacity = 0; });
+  const d = new Date(), p = (v) => String(v).padStart(2, "0");
+  const name = `kaodashi_${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}.jpg`;
+  const file = new File([blob], name, { type: "image/jpeg" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = name; a.title = "クリックで保存";
+  a.addEventListener("click", (e) => { if (canShareFiles(file)) { e.preventDefault(); shareFile(file); } });
+  const img = new Image(); img.src = url; a.appendChild(img);
+  const gal = $("gallery"); gal.prepend(a);
+  while (gal.children.length > 12) { URL.revokeObjectURL(gal.lastChild.href); gal.lastChild.remove(); }
+  lastFile = file;
+  $("share").hidden = false; $("tip").style.display = "block";
+  setStatus(canShareFiles(file) ? "撮影しました！「保存・共有」から写真に保存できます" : "撮影しました！ 下の写真をクリックすると保存できます");
+  busy = false; $("shoot").disabled = false;
+}
+
+// スマホでは共有メニュー（「画像を保存」「LINEで送る」など）を開き、使えない環境ではダウンロードする
+let lastFile = null;
+const canShareFiles = (file) => !!(navigator.canShare && navigator.canShare({ files: [file] }));
+async function shareFile(file) {
+  if (canShareFiles(file)) {
+    try { await navigator.share({ files: [file], title: "顔出し看板" }); }
+    catch (e) { if (e.name !== "AbortError") console.error(e); }
+    return;
+  }
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(file); a.download = file.name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+// ---------- 操作 ----------
+$("theme").addEventListener("change", (e) => { themeKey = e.target.value; buildBackground(); updateHint(); });
+$("orient").addEventListener("change", (e) => { orient = e.target.value; setupSize(); updateHint(); });
+$("holeSize").addEventListener("input", (e) => { holeScale = parseFloat(e.target.value); });
+$("mirror").addEventListener("change", (e) => { mirror = e.target.checked; tracks = []; maskReady = false; });
+$("cutout").addEventListener("change", (e) => { cutout = e.target.checked; maskReady = false; });
+$("shoot").addEventListener("click", shoot);
+$("share").addEventListener("click", () => { if (lastFile) shareFile(lastFile); });
+$("switchCam").addEventListener("click", async () => {
+  facing = facing === "user" ? "environment" : "user";
+  $("switchCam").disabled = true;
+  try { await startCamera(); setStatus(facing === "user" ? "前面カメラに切り替えました" : "背面カメラに切り替えました"); }
+  catch (e) { console.error(e); setStatus("カメラを切り替えられませんでした"); }
+  $("switchCam").disabled = false;
+});
+// iPhone の Safari などは全画面表示に対応していないのでボタンを隠す
+if (!document.fullscreenEnabled) $("fullscreen").hidden = true;
+$("fullscreen").addEventListener("click", () => {
+  if (document.fullscreenElement) document.exitFullscreen(); else $("stage").requestFullscreen();
+});
+$("upload").addEventListener("change", async (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  try {
+    customImage = await createImageBitmap(f);
+    const opt = $("theme").querySelector('option[value="custom"]');
+    opt.disabled = false; $("theme").value = "custom"; themeKey = "custom";
+    // 画像の縦横に合わせて向きを切り替える
+    orient = customImage.height > customImage.width ? "portrait" : "landscape";
+    $("orient").value = orient;
+    setupSize(); updateHint();
+    setStatus(holes.length
+      ? `看板画像を読み込みました。透明な穴を ${holes.length} か所見つけました`
+      : "看板画像を読み込みました（透明な穴がないので、顔の位置に合わせて表示します）");
+  } catch (err) { console.error(err); setStatus("画像を読み込めませんでした"); }
+  e.target.value = "";
+});
+document.addEventListener("keydown", (e) => {
+  if (e.code === "Space" && e.target.tagName !== "INPUT" && e.target.tagName !== "SELECT") { e.preventDefault(); shoot(); }
+});
+
+start();
+</script>
+</body>
+</html>
